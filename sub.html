@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>モンスト反射ガイド（Web版）</title>
+
+<style>
+  body { background: #222; color: #fff; text-align: center; }
+
+  /* ★ スマホでズレない canvas 表示 */
+  canvas {
+    width: 100%;        /* 横幅100%で縮小 */
+    height: auto;       /* 縦は比率維持 */
+    background: #333;
+    margin-top: 20px;
+    touch-action: none; /* スマホの誤操作防止 */
+  }
+
+  #enemySizeFloating {
+    position: absolute;
+    display: none;
+    width: 120px;
+  }
+</style>
+</head>
+<body>
+
+<h2>モンスト反射ガイド（Web版）</h2>
+
+<input type="file" id="imgInput"><br><br>
+
+<label><input type="checkbox" id="screenshotGridToggle" checked> スクショ罫線</label>
+<label><input type="checkbox" id="blackFrameToggle" checked> 黒枠</label>
+<label><input type="checkbox" id="blueFrameToggle" checked> 青枠</label>
+<label><input type="checkbox" id="enemyReflectToggle" checked> 敵との反射を有効にする</label>
+
+<br><br>
+
+<button id="addEnemy">敵を追加</button>
+<button id="removeEnemy">選択中の敵を削除</button>
+
+<br><br>
+
+<canvas id="stage"></canvas>
+
+<input type="range" id="enemySizeFloating" min="10" max="200" value="40">
+
+<script>
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+
+let bgImage = null;
+let start = null;
+let direction = null;
+
+let dragging = null;
+let activeEnemyIndex = -1;
+
+let enemies = []; // { x, y, r, pixel, mask }
+
+/* ---------------------------------------------------------
+   ★ スマホ対応：正しい内部座標を取得する関数
+--------------------------------------------------------- */
+function getPointerPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    const cx = (e.touches ? e.touches[0].clientX : e.clientX);
+    const cy = (e.touches ? e.touches[0].clientY : e.clientY);
+
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+
+    return {
+        x: (cx - rect.left) * scaleX,
+        y: (cy - rect.top) * scaleY
+    };
+}
+
+/* ---------------------------------------------------------
+   ★ マウス + タッチ対応イベント
+--------------------------------------------------------- */
+function pointerDown(e) {
+    const { x: mx, y: my } = getPointerPos(e);
+
+    if (enemies.length > 0) {
+        const idx = pickEnemy(mx, my);
+        const en = enemies[idx];
+        if (dist2(mx, my, en.x, en.y) <= en.r * en.r) {
+            dragging = "enemy";
+            activeEnemyIndex = idx;
+            updateEnemySlider();
+            return;
+        }
+    }
+    dragging = "ally";
+    start = { x: mx, y: my };
+}
+
+function pointerMove(e) {
+    if (!dragging) return;
+    const { x: mx, y: my } = getPointerPos(e);
+
+    if (dragging === "ally") {
+        if (!start) return;
+        direction = { x: mx - start.x, y: my - start.y };
+    } else if (dragging === "enemy") {
+        const en = enemies[activeEnemyIndex];
+        en.x = mx; 
+        en.y = my;
+        updateEnemySlider();
+    }
+    draw();
+}
+
+function pointerUp() {
+    dragging = null;
+    start = null;
+}
+
+/* PC用 */
+canvas.addEventListener("mousedown", pointerDown);
+canvas.addEventListener("mousemove", pointerMove);
+canvas.addEventListener("mouseup", pointerUp);
+
+/* スマホ用 */
+canvas.addEventListener("touchstart", e => { e.preventDefault(); pointerDown(e); });
+canvas.addEventListener("touchmove",  e => { e.preventDefault(); pointerMove(e); });
+canvas.addEventListener("touchend",   e => { e.preventDefault(); pointerUp(e); });
+
+/* ---------------------------------------------------------
+   ★ 画像読み込み
+--------------------------------------------------------- */
+document.getElementById("imgInput").onchange = e => {
+    const img = new Image();
+    img.onload = () => {
+        bgImage = img;
+        canvas.width = img.width;
+        canvas.height = img.height;
+        draw();
+    };
+    img.src = URL.createObjectURL(e.target.files[0]);
+};
+/* ---------------------------------------------------------
+   ピクセル円マスク生成（外周ピクセルのみ）
+--------------------------------------------------------- */
+function generatePixelCircle(r, pixel) {
+    const size = Math.ceil((r * 2) / pixel);
+    const inside = [];
+    const mask = [];
+
+    for (let iy = 0; iy < size; iy++) {
+        inside[iy] = [];
+        for (let ix = 0; ix < size; ix++) {
+            const cx = (ix + 0.5) * pixel - r;
+            const cy = (iy + 0.5) * pixel - r;
+            inside[iy][ix] = (cx*cx + cy*cy <= r*r);
+        }
+    }
+
+    for (let iy = 0; iy < size; iy++) {
+        for (let ix = 0; ix < size; ix++) {
+            if (!inside[iy][ix]) continue;
+
+            const neighbors = [
+                [ix+1, iy], [ix-1, iy],
+                [ix, iy+1], [ix, iy-1]
+            ];
+
+            let isEdge = false;
+            for (const [nx, ny] of neighbors) {
+                if (ny < 0 || ny >= size || nx < 0 || nx >= size) {
+                    isEdge = true;
+                    break;
+                }
+                if (!inside[ny][nx]) {
+                    isEdge = true;
+                    break;
+                }
+            }
+
+            if (isEdge) mask.push({ x: ix, y: iy });
+        }
+    }
+
+    return mask;
+}
+
+/* ---------------------------------------------------------
+   固定パラメータ（黄色罫線・黒枠）
+--------------------------------------------------------- */
+const yellowOffsetX = 0;
+const yellowOffsetY = -3;
+const yellowScale   = 0.7433;
+
+const blackOffsetX = 40.5;
+const blackOffsetY = 363.5;
+const blackScale   = 1.2477;
+
+const fieldW = 632 * blackScale;
+const fieldH = 720 * blackScale;
+
+const cellX = fieldW / 58;
+const cellY = fieldH / 66;
+
+const blueOffsetX = blackOffsetX - 3 * cellX;
+const blueOffsetY = blackOffsetY - 3 * cellY;
+const blueW = fieldW + 6 * cellX;
+const blueH = fieldH + 6 * cellY;
+
+/* ---------------------------------------------------------
+   チェックボックス変更でリアルタイム反映
+--------------------------------------------------------- */
+["screenshotGridToggle", "blackFrameToggle", "blueFrameToggle", "enemyReflectToggle"]
+.forEach(id => document.getElementById(id).addEventListener("change", draw));
+
+/* ---------------------------------------------------------
+   敵追加
+--------------------------------------------------------- */
+document.getElementById("addEnemy").addEventListener("click", () => {
+    const r = 40;
+    const pixel = 6;
+    enemies.push({
+        x: canvas.width / 2,
+        y: canvas.height / 2,
+        r,
+        pixel,
+        mask: generatePixelCircle(r, pixel)
+    });
+    activeEnemyIndex = enemies.length - 1;
+    updateEnemySlider();
+    draw();
+});
+
+/* ---------------------------------------------------------
+   敵削除
+--------------------------------------------------------- */
+document.getElementById("removeEnemy").addEventListener("click", () => {
+    if (activeEnemyIndex === -1) return;
+    enemies.splice(activeEnemyIndex, 1);
+    activeEnemyIndex = enemies.length - 1;
+    updateEnemySlider();
+    draw();
+});
+
+/* ---------------------------------------------------------
+   敵サイズスライダー
+--------------------------------------------------------- */
+const enemySlider = document.getElementById("enemySizeFloating");
+
+enemySlider.addEventListener("input", e => {
+    if (activeEnemyIndex === -1) return;
+    const v = Number(e.target.value);
+    const enemy = enemies[activeEnemyIndex];
+    enemy.r = v;
+    enemy.mask = generatePixelCircle(enemy.r, enemy.pixel);
+    draw();
+});
+
+function updateEnemySlider() {
+    if (activeEnemyIndex === -1) {
+        enemySlider.style.display = "none";
+        return;
+    }
+
+    const e = enemies[activeEnemyIndex];
+    const rect = canvas.getBoundingClientRect();
+
+    enemySlider.style.display = "block";
+    enemySlider.value = e.r;
+
+    const scaleX = rect.width / canvas.width;
+    const scaleY = rect.height / canvas.height;
+
+    const screenX = rect.left + e.x * scaleX;
+    const screenY = rect.top + e.y * scaleY;
+
+    enemySlider.style.left = `${screenX - enemySlider.offsetWidth / 2}px`;
+    enemySlider.style.top  = `${screenY + e.r * scaleY + 10}px`;
+}
+
+/* ---------------------------------------------------------
+   ユーティリティ
+--------------------------------------------------------- */
+function normalize(v) {
+    const len = Math.hypot(v.x, v.y);
+    return len === 0 ? { x: 0, y: 0 } : { x: v.x / len, y: v.y / len };
+}
+function reflect(v, n) {
+    const dot = v.x * n.x + v.y * n.y;
+    return { x: v.x - 2 * dot * n.x, y: v.y - 2 * dot * n.y };
+}
+function dist2(x1, y1, x2, y2) {
+    const dx = x1 - x2, dy = y1 - y2;
+    return dx*dx + dy*dy;
+}
+function pickEnemy(mx, my) {
+    let best = -1, bestD = Infinity;
+    enemies.forEach((e, idx) => {
+        const d = dist2(mx, my, e.x, e.y);
+        if (d < bestD) { bestD = d; best = idx; }
+    });
+    return best;
+}
+
+/* ---------------------------------------------------------
+   ピクセル敵衝突
+--------------------------------------------------------- */
+function collidePixelEnemy(next, enemy, hitR) {
+    const r = enemy.r, p = enemy.pixel;
+
+    for (const cell of enemy.mask) {
+        const cx = enemy.x - r + cell.x * p + p/2;
+        const cy = enemy.y - r + cell.y * p + p/2;
+
+        const dx = next.x - cx;
+        const dy = next.y - cy;
+
+        const dist = Math.hypot(dx, dy);
+        if (dist >= hitR - p/2 && dist <= hitR + p/2) {
+            return { hit: true, dx, dy };
+        }
+    }
+    return { hit: false };
+}
+
+/* ---------------------------------------------------------
+   simulate：青壁反射＋ピクセル敵反射
+--------------------------------------------------------- */
+function simulate() {
+    if (!direction) return [];
+
+    let pos = { ...start };
+    let vel = normalize(direction);
+    let points = [pos];
+
+    const minX = blueOffsetX;
+    const maxX = blueOffsetX + blueW;
+    const minY = blueOffsetY;
+    const maxY = blueOffsetY + blueH;
+
+    const hitR = cellX * 3;
+
+    const STEP = 1;
+    const DIST = 1000;
+    const MAX_REFLECT = 6;
+
+    const enemyReflectOn = document.getElementById("enemyReflectToggle").checked;
+
+    for (let bounce = 0; bounce < MAX_REFLECT; bounce++) {
+
+        let moved = 0;
+
+        while (moved < DIST) {
+
+            let next = {
+                x: pos.x + vel.x * STEP,
+                y: pos.y + vel.y * STEP
+            };
+
+            let hitX = false;
+            let hitY = false;
+
+            if (next.x - hitR < minX) {
+                next.x = minX + hitR;
+                hitX = true;
+            }
+            if (next.x + hitR > maxX) {
+                next.x = maxX - hitR;
+                hitX = true;
+            }
+            if (next.y - hitR < minY) {
+                next.y = minY + hitR;
+                hitY = true;
+            }
+            if (next.y + hitR > maxY) {
+                next.y = maxY - hitR;
+                hitY = true;
+            }
+
+            if (hitX || hitY) {
+                points.push({ ...next });
+
+                if (hitX && hitY) {
+                    vel.x = -vel.x;
+                    vel.y = -vel.y;
+                } else if (hitX) {
+                    vel.x = -vel.x;
+                } else if (hitY) {
+                    vel.y = -vel.y;
+                }
+
+                pos = next;
+                break;
+            }
+
+            if (enemyReflectOn) {
+                for (const enemy of enemies) {
+
+                    const col = collidePixelEnemy(next, enemy, hitR);
+                    if (col.hit) {
+
+                        const r = enemy.r;
+                        const p = enemy.pixel;
+
+                        const cx = enemy.x - r + Math.round((col.dx > 0 ? -1 : 1) * p / 2);
+                        const cy = enemy.y - r + Math.round((col.dy > 0 ? -1 : 1) * p / 2);
+
+                        if (Math.abs(col.dx) > Math.abs(col.dy)) {
+                            vel.x = -vel.x;
+                            next.x = cx + Math.sign(col.dx) * hitR;
+                        } else {
+                            vel.y = -vel.y;
+                            next.y = cy + Math.sign(col.dy) * hitR;
+                        }
+
+                        points.push({ ...next });
+                        pos = next;
+
+                        bounce++;
+                        break;
+                    }
+                }
+            }
+
+            pos = next;
+            moved += STEP;
+        }
+
+        points.push({ ...pos });
+    }
+
+    return points;
+}
+
+/* ---------------------------------------------------------
+   描画
+--------------------------------------------------------- */
+function drawScreenshotGrid() {
+    const gridW = 1170 * yellowScale;
+    const gridH = 2532 * yellowScale;
+    const cell  = 18.28125 * yellowScale;
+
+    ctx.strokeStyle = "rgba(255,255,0,0.4)";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(yellowOffsetX, yellowOffsetY, gridW, gridH);
+
+    let index = 0;
+    for (let x = 0; x <= gridW; x += cell) {
+        ctx.beginPath();
+        ctx.moveTo(yellowOffsetX + x, yellowOffsetY);
+        ctx.lineTo(yellowOffsetX + x, yellowOffsetY + gridH);
+        ctx.lineWidth = (index % 10 === 0) ? 3 : 1;
+        ctx.stroke();
+        index++;
+    }
+
+    index = 0;
+    for (let y = 0; y <= gridH; y += cell) {
+        ctx.beginPath();
+        ctx.moveTo(yellowOffsetX, yellowOffsetY + y);
+        ctx.lineTo(yellowOffsetX + gridW, yellowOffsetY + y);
+        ctx.lineWidth = (index % 10 === 0) ? 3 : 1;
+        ctx.stroke();
+        index++;
+    }
+}
+
+function drawBlackGrid() {
+    if (!document.getElementById("blackFrameToggle").checked) return;
+
+    ctx.strokeStyle = "rgba(0,0,0,0.9)";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(blackOffsetX, blackOffsetY, fieldW, fieldH);
+}
+
+function drawBlueFrame() {
+    if (!document.getElementById("blueFrameToggle").checked) return;
+
+    ctx.strokeStyle = "rgba(0,120,255,0.9)";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(blueOffsetX, blueOffsetY, blueW, blueH);
+}
+
+function drawHitCircle(cx, cy) {
+    const rx = cellX * 3;
+    const ry = cellY * 3;
+    const N = 32;
+
+    ctx.beginPath();
+    for (let i = 0; i <= N; i++) {
+        const t = (i / N) * Math.PI * 2;
+        const x = cx + Math.cos(t) * rx;
+        const y = cy + Math.sin(t) * ry;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "white";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+}
+
+function drawCharacterCircle(cx, cy) {
+    const rx = cellX * 5;
+    const ry = cellY * 5;
+    const N = 32;
+
+    ctx.beginPath();
+    for (let i = 0; i <= N; i++) {
+        const t = (i / N) * Math.PI * 2;
+        const x = cx + Math.cos(t) * rx;
+        const y = cy + Math.sin(t) * ry;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "cyan";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+}
+
+function drawEnemy(e, idx) {
+    ctx.fillStyle = "black";
+
+    const r = e.r;
+    const p = e.pixel;
+
+    e.mask.forEach(cell => {
+        const px = e.x - r + cell.x * p;
+        const py = e.y - r + cell.y * p;
+        ctx.fillRect(px, py, p, p);
+    });
+
+    if (idx === activeEnemyIndex) {
+        ctx.strokeStyle = "yellow";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(e.x - r, e.y - r, r * 2, r * 2);
+    }
+}
+
+/* ---------------------------------------------------------
+   メイン描画
+--------------------------------------------------------- */
+function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (bgImage) ctx.drawImage(bgImage, 0, 0);
+
+    if (document.getElementById("screenshotGridToggle").checked) drawScreenshotGrid();
+    drawBlackGrid();
+    drawBlueFrame();
+
+    const pts = simulate();
+    if (pts.length > 1) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        pts.forEach(p => ctx.lineTo(p.x, p.y));
+        ctx.strokeStyle = "red";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+    }
+
+    if (start) {
+        drawHitCircle(start.x, start.y);
+        drawCharacterCircle(start.x, start.y);
+    }
+
+    enemies.forEach((e, idx) => drawEnemy(e, idx));
+
+    updateEnemySlider();
+}
+
+</script>
+</body>
+</html>
